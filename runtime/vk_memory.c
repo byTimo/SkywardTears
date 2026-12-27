@@ -792,12 +792,14 @@ static void dirty_frame(uint64_t frame);
 
 static void mirror_log(uint64_t frame);
 static void shadow_log(uint64_t frame);
+static void mem_log(void);
 static int dead_pending(void);
 
 static void vram_log(uint64_t frame);
 
 void vk_mem_census(uint64_t frame) {
     static uint64_t window_start;
+    mem_log();
     if ((rt_trace & RT_TRACE_PERF) && frame % 600 == 0) vram_log(frame);
     if ((rt_trace & RT_TRACE_PERF) && !vk_mirror_on) dirty_frame(frame);
     if ((rt_trace & RT_TRACE_PERF) ? frame % 60 == 0 : frame == 600 || frame == 1800)
@@ -1416,6 +1418,41 @@ static void shadow_log(uint64_t frame) {
            qpc_ms(s_ticks), nspend);
     s_syncs = s_queries = s_copied = s_untracked = s_wb_bytes = s_ticks = 0;
     plat_mutex_unlock(&shadow_lock);
+}
+
+// TOTK_MEM_LOG=1 (the Steam Deck profile's default, cfg.c DECK; 0 elsewhere): once a minute, what the shadow copies
+// hold, how many of the imported pools the GPU has used, the process's resident memory and what the system can still
+// give without swapping (MemAvailable of /proc/meminfo on Linux). Where the GPU shares system memory, this line tells
+// a frame-time collapse from running out of memory apart from one with another cause. Called once a frame by
+// vk_mem_census, from the one thread that presents.
+static void mem_log(void) {
+    static int on = -1;
+    static uint64_t next_ns;
+    if (on < 0) on = cfg_bool("TOTK_MEM_LOG");
+    if (!on) return;
+    uint64_t now = plat_now_ns();
+    if (now < next_ns) return;
+    next_ns = now + 60000000000ull;
+    uint64_t n = 0, bytes = 0, used_n = 0, used_bytes = 0, waiting = 0;
+    plat_mutex_lock_shared(&pool_lock);
+    for (int i = 0; i < pool_index.n; i++) {
+        const PoolRec *r = pool_index.e[i].buf;
+        if (r->kind != POOL_IMPORT) continue;
+        n++, bytes += r->size;
+        if (r->used) used_n++, used_bytes += r->size;
+        if (__atomic_load_n(&r->lazy, __ATOMIC_RELAXED)) waiting++;
+    }
+    plat_mutex_unlock_shared(&pool_lock);
+    plat_mutex_lock(&shadow_lock);
+    long long sn = (long long)s_live_n;
+    double sb = s_live_bytes / 1048576.0;
+    plat_mutex_unlock(&shadow_lock);
+    float used_mb, total_mb, proc_mb;
+    plat_mem_info(&used_mb, &total_mb, &proc_mb);
+    rt_log("mem: status: shadow %.1f MiB in %lld pools; GPU used %llu of %llu imported pools (%.1f of %.1f MiB), %llu "
+           "without a buffer until their first GPU use; process resident %.0f MiB; system available %.0f of %.0f MiB",
+           sb, sn, (unsigned long long)used_n, (unsigned long long)n, used_bytes / 1048576.0, bytes / 1048576.0,
+           (unsigned long long)waiting, proc_mb, total_mb >= 0 && used_mb >= 0 ? total_mb - used_mb : -1.0f, total_mb);
 }
 
 void vk_mem_dirty_submit(void) {

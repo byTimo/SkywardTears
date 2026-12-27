@@ -66,5 +66,7 @@ rstick_sens = 100
 # vma_block_mib = 64
 # Cap on idle released texture VRAM in MiB (default 256)
 # tex_released_mib = 256
+# Memory status line in the log once a minute (default 0; 1 on the Steam Deck)
+# mem_log = 0
 # Background Vulkan command recorder thread (default 1 on all GPUs; set 0 to troubleshoot)
 # vk_recorder = 1
