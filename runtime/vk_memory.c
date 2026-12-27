@@ -55,6 +55,7 @@ typedef struct PoolRec {
     volatile int32_t used;                // resolved at least once: the GPU may still read it at finalize
     volatile uint64_t last_fence;         // newest submission timeline fence that referenced this POOL_IMPORT on the GPU
     volatile uint8_t lazy;                // POOL_IMPORT whose import is deferred to the first GPU use (TOTK_POOL_LAZY, lazy_import)
+    uint64_t lazy_retry_ns;               // lazy_lock: a refused shadow allocation is not tried again before this time; 0 never refused
     // TOTK_TRACE=perf dirty census (vk_mem_dirty_submit), replay thread under the submit lock only:
     uint32_t bound_sub;                // last submit that bound it as a buffer (dirty_sub), 0 never
     uint32_t synced_gen;               // page generation its lazy-mirror count covers; DIRTY_UNSYNCED until scanned
@@ -85,6 +86,7 @@ typedef struct PoolRec {
 
 static void mirror_forget(PoolRec *r);   // pool_lock exclusive: off the mirrored list
 static int shadow_on;                    // shadow mode: imported pools get shadow storage instead (vk_mem_class_log)
+static int shadow_lazy;                  // TOTK_SHADOW_LAZY: a shadow is made at its pool's first GPU use (mirror_mode)
 static int shadow_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size);
 static void shadow_touch(PoolRec *r);
 static void shadow_forget(PoolRec *r);
@@ -233,13 +235,18 @@ static int import_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
 // them; the memory census of the same runs had the GPU resolve only 6% of the imported pools at frame 600 and 27% at
 // frame 5400. On a scripted 72 s route (RTX 5060 Ti) it cut the imports from 3219 to 901 and their total from 27 s to
 // 1.2 s, and the stalls from four of 360 to 950 ms to one of 993 ms.
-// Shadow storage copies the guest pages when it is made, so it always imports at once.
+// Shadow storage is a second copy of the pool, so making it for a pool the GPU never reads only costs memory: a Steam
+// Deck's log had 1577 pools with 5380.9 MiB of shadows at frame 1800, of which the GPU had resolved 172 (457.1 MiB), on
+// a machine whose 16 GB the game, its heap and the GPU share. With TOTK_SHADOW_LAZY (mirror_mode: on by default on
+// Linux with an integrated GPU) the shadow waits for the first GPU use like an import does; with it off a shadow is
+// made when its pool is initialized, as before.
 static int lazy_enabled(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = cfg_get("TOTK_POOL_LAZY");
-        on = !(e && !strcmp(e, "0")) && !shadow_on;
-        if (on) rt_log("vk: imported pools are imported on their first GPU use (TOTK_POOL_LAZY)");
+        on = !(e && !strcmp(e, "0")) && (!shadow_on || shadow_lazy);
+        if (on) rt_log("vk: imported pools %s on their first GPU use (%s)", shadow_on ? "get their shadow storage" : "are imported",
+                       shadow_on ? "TOTK_SHADOW_LAZY" : "TOTK_POOL_LAZY");
     }
     return on;
 }
@@ -248,17 +255,40 @@ static int import_pool_preserve_ww(VkCtx *c, PoolRec *r);
 
 // The deferred import. The caller holds pool_lock, shared or exclusive: a finalize needs it exclusively, so the record
 // stays alive here. Returns whether r has a GPU buffer afterwards.
+// A refused import stays refused, as before. A refused shadow (shadow_pool: the allocation failed, most likely for
+// want of memory) keeps the pool deferred instead, and the next use after SHADOW_RETRY_NS tries again: memory the
+// texture cache gave back meanwhile may make room, and until then the pool resolves as unbacked.
+#define SHADOW_RETRY_NS 1000000000ull
+#define SHADOW_SLOW_NS 5000000ull
 static int lazy_import(PoolRec *r) {
     if (!__atomic_load_n(&r->lazy, __ATOMIC_ACQUIRE)) return r->buf != VK_NULL_HANDLE;
     plat_mutex_lock(&lazy_lock);
     if (r->lazy) {
+        uint64_t t0 = qpc();
+        if (shadow_on && r->lazy_retry_ns && t0 < r->lazy_retry_ns) {
+            plat_mutex_unlock(&lazy_lock);
+            return 0;
+        }
         if (!import_pool_preserve_ww(vk_ctx(), r)) {
-            long n = plat_inc32(&n_import_failures);
-            if (n <= 8) rt_log("vk: pool %#llx (flags %#x, %#llx bytes) has no GPU buffer (%ld so far)", (unsigned long long)r->lo,
-                               r->flags, (unsigned long long)r->size, n);
+            if (!r->lazy_retry_ns) {   // counted and logged once per pool, however often it is tried again
+                long n = plat_inc32(&n_import_failures);
+                if (n <= 8) rt_log("vk: pool %#llx (flags %#x, %#llx bytes) has no GPU buffer (%ld so far)", (unsigned long long)r->lo,
+                                   r->flags, (unsigned long long)r->size, n);
+            }
             r->buf = VK_NULL_HANDLE;
+            if (shadow_on) {
+                r->lazy_retry_ns = t0 + SHADOW_RETRY_NS;
+                plat_mutex_unlock(&lazy_lock);
+                return 0;
+            }
         } else {
             plat_inc32(&n_lazy_imports);
+            // The copy runs on the thread that replays the submission: a large pool's first use shows as a long frame.
+            static int32_t n_slow_shadow;
+            uint64_t dt = qpc() - t0;
+            if (shadow_on && dt > SHADOW_SLOW_NS && plat_inc32(&n_slow_shadow) <= 32)
+                rt_log("mem: shadow of %.1f MiB made at its pool's first GPU use took %.1f ms",
+                       (r->import_hi - r->import_lo) / 1048576.0, qpc_ms(dt));
         }
         __atomic_store_n(&r->lazy, 0, __ATOMIC_RELEASE);
     }
@@ -374,8 +404,9 @@ int vk_pool_init(pool_t *p) {
     } else {
         r->kind = POOL_IMPORT;
         if (lazy_enabled()) {
-            // Deferred (lazy_import): the host range is the one import_pool would compute, for code that reads it early.
-            uint64_t al = c->min_imported_host_alignment ? c->min_imported_host_alignment : 0x1000;
+            // Deferred (lazy_import): the host range is the one import_pool (or shadow_pool, which aligns to pages)
+            // would compute, for code that reads it early.
+            uint64_t al = !shadow_on && c->min_imported_host_alignment ? c->min_imported_host_alignment : 0x1000;
             r->import_lo = r->lo & ~(al - 1);
             r->import_hi = (r->lo + r->size + al - 1) & ~(al - 1);
             r->lazy = 1;
@@ -1173,8 +1204,9 @@ static int import_pool_preserve_ww(VkCtx *c, PoolRec *r) {
     uint64_t al = (c && c->min_imported_host_alignment) ? c->min_imported_host_alignment : 0x1000;
     uint64_t lo = (r->lo & ~(al - 1)) & ~0xfffull;
     uint64_t hi = (((r->lo + r->size + al - 1) & ~(al - 1)) + 0xfff) & ~0xfffull;
+    if (shadow_on) return import_pool(c, r, r->lo, r->size);   // a shadow only reads the pages: frozen ones stay frozen
     mem_thaw(lo, hi > lo ? hi - lo : r->size);   // the import may need write access to the pages; thaw before gen_lock
-    if (shadow_on || !c || !r->size || hi <= lo) return import_pool(c, r, r->lo, r->size);
+    if (!c || !r->size || hi <= lo) return import_pool(c, r, r->lo, r->size);
     uint64_t np = (hi - lo) >> GEN_PAGE_SHIFT;
     uint64_t *hb = malloc((size_t)np * sizeof *hb);
     uint64_t *ha = hb ? malloc((size_t)np * sizeof *ha) : NULL;
@@ -1239,19 +1271,28 @@ static int shadow_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
                                   .requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                   .preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT};
     VmaAllocationInfo info;
-    VkResult res = vmaCreateBuffer(c->vma, &bi, &ai, &r->buf, &r->salloc, &info);
+    VkBuffer buf = VK_NULL_HANDLE;
+    VmaAllocation alloc = NULL;
+    VkResult res = vmaCreateBuffer(c->vma, &bi, &ai, &buf, &alloc, &info);
     if (res != VK_SUCCESS) {
-        rt_log("vk: pool %#llx+%#llx: shadow allocation failed (%d)", (unsigned long long)addr, (unsigned long long)size,
-               (int)res);
+        static int32_t n_refused;
+        if (plat_inc32(&n_refused) <= 16)
+            rt_log("vk: pool %#llx+%#llx: shadow allocation failed (%d)", (unsigned long long)addr, (unsigned long long)size,
+                   (int)res);
         r->buf = VK_NULL_HANDLE, r->salloc = NULL;
         return 0;
     }
-    r->smap = info.pMappedData;
     plat_mutex_lock(&gen_lock);
     r->sgen = gen_now;   // the copy below holds every write stamped so far; later stamps are copied again
     plat_mutex_unlock(&gen_lock);
-    memcpy(r->smap, (const void *)(uintptr_t)r->import_lo, n);
+    // The game's threads may write the pool while this copies (always so at a first GPU use, TOTK_SHADOW_LAZY): such a
+    // write is stamped by a write-watch query after this point, with a generation above sgen, and the next sync copies
+    // its page again. The record gets the buffer and the mapping only once the copy is complete: at a first GPU use
+    // the pool is already in the index, and vk_gpu_written, which copies shadow bytes back into guest memory under
+    // shadow_lock, must never find a mapping that is still being filled.
+    memcpy(info.pMappedData, (const void *)(uintptr_t)r->import_lo, n);
     plat_mutex_lock(&shadow_lock);
+    r->buf = buf, r->salloc = alloc, r->smap = info.pMappedData;
     s_live_n++, s_live_bytes += (int64_t)n;
     plat_mutex_unlock(&shadow_lock);
     plat_inc32(&n_imports);
@@ -1662,8 +1703,17 @@ static void mirror_mode(int discrete) {
 #else
     shadow_on = !sh || !*sh || strcmp(sh, "0");
 #endif
-    if (shadow_on) rt_log("mem: shadow storage: CPU-visible pools are host-visible copies of guest memory, not imports%s",
-                          sh && *sh ? " (TOTK_SHADOW)" : "");
+    // TOTK_SHADOW_LAZY (lazy_enabled): auto is on where shadows are the default and the GPU shares system memory, Linux
+    // with an integrated GPU; a discrete GPU, Windows and macOS keep making every shadow at once unless it is 1.
+    const char *sl = cfg_value("TOTK_SHADOW_LAZY");
+#if defined(_WIN32) || defined(__APPLE__)
+    shadow_lazy = shadow_on && !strcmp(sl, "1");
+#else
+    shadow_lazy = shadow_on && (!strcmp(sl, "1") || (strcmp(sl, "0") && !discrete));
+#endif
+    if (shadow_on) rt_log("mem: shadow storage: CPU-visible pools are host-visible copies of guest memory, not imports%s; "
+                          "a shadow is made %s (TOTK_SHADOW_LAZY=%s)", sh && *sh ? " (TOTK_SHADOW)" : "",
+                          shadow_lazy ? "at its pool's first GPU use" : "with its pool", sl);
     rt_log("mem: mode %s (%s): %s", mode == 2 ? "verify" : mode ? "mirror" : "import", why,
            mode ? "pools used as buffers get a device-local mirror" : "every CPU-visible pool is imported host memory");
 }

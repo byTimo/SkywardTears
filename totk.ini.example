@@ -68,5 +68,7 @@ rstick_sens = 100
 # tex_released_mib = 256
 # Memory status line in the log once a minute (default 0; 1 on the Steam Deck)
 # mem_log = 0
+# Linux shadow copies of the game's GPU pools: auto (made at a pool's first GPU use with an integrated GPU), 0 (all made at once), 1
+# shadow_lazy = auto
 # Background Vulkan command recorder thread (default 1 on all GPUs; set 0 to troubleshoot)
 # vk_recorder = 1

@@ -169,7 +169,10 @@ re-protecting imported memory invalidates the driver's userptr buffer on every s
 amdgpu), and importing pins the pages, which drops their write protection. Each CPU-visible pool therefore gets a
 host-visible copy (shadow storage, `runtime/vk_memory.c`): the pages the CPU wrote go in before each submit, and the GPU's
 writes come back at its fence. In play that costs about 0.2 ms a frame and doubles the memory of those pools (about
-1.1 GB). `TOTK_SHADOW=1` turns it on under Windows too. The Steam Deck's RADV has `VK_EXT_external_memory_host` as
+1.1 GB in 1.2.1; a Steam Deck log of 1.4.3 had 5.4 GB of shadows, 457 MiB of them in pools the GPU had used). With an
+integrated GPU, which shares system memory, a pool's shadow is therefore made at its first GPU use
+(`shadow_lazy = auto`; `0` makes every shadow with its pool, as before and as a discrete GPU still does; `1` forces
+it on). `TOTK_SHADOW=1` turns shadow storage on under Windows too. The Steam Deck's RADV has `VK_EXT_external_memory_host` as
 well: the shadow copies are chosen for the measured cost above, not for a missing extension.
 
 The Deck's GPU (Van Gogh) has no native ASTC, so its textures go through the compute decoder (`runtime/vk_astc.c`,
