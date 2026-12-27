@@ -1,17 +1,21 @@
 #!/bin/sh
-# Builds the runtime library (libtotkrt.a) from this checkout on a Steam Deck or another x86-64 Linux PC and puts it
-# into an extracted copy of the released AppImage, so a change in runtime/ can be tried without a new AppImage.
+# Puts this checkout's runtime changes into an extracted copy of the released AppImage on a Steam Deck or another
+# x86-64 Linux PC, so a change in runtime/ can be tried without a new AppImage.
 #
-# The compiler, sysroot, library headers and Ninja come from the AppImage itself: the build command is the one
-# tools/build_skyward_linux.py (build_runtime_lib) uses for the release. The launcher hashes libtotkrt.a into its
-# build stamp (crates/st-launcher/src/pipeline.rs compute_expected_build_stamp), so it relinks the game at the next
-# Play once the library differs.
+# The AppImage carries the compiler, sysroot, library headers, Ninja and llvm-ar the player's PC links the game with,
+# but its sysroot has no C++ standard headers, so it cannot compile the whole runtime library (libtotkrt.a). This
+# script therefore compiles only the runtime/*.c files that differ from the release the AppImage was built from, with
+# the flags tools/build_game.py --make-runtime-lib gives them (the command of tools/build_skyward_linux.py
+# build_runtime_lib), and replaces those objects in a copy of the AppImage's own library. The launcher hashes
+# libtotkrt.a into its build stamp (crates/st-launcher/src/pipeline.rs compute_expected_build_stamp), so it relinks
+# the game at the next Play once the library differs.
 #
-# Only for changes that leave runtime/*.h alone: the game's generated C is compiled against the headers inside the
-# AppImage, which this script does not replace.
+# It refuses changes it cannot carry: a changed header (the game's generated C is compiled against the headers
+# inside the AppImage) or a changed C++ file. Those need a new AppImage.
 #
 #   ./deck_build.sh                      # finds *SkywardTears*.AppImage under the home folder or an SD card
 #   ./deck_build.sh /path/to/the.AppImage
+#   ./deck_build.sh --base=REV           # the commit the AppImage was built from (default: where this branch left origin/main)
 #   ./deck_build.sh --restore            # puts the AppImage's own library back into the extracted copy
 #
 # Everything it writes goes under build/deck/ (ignored by git). Game data and saves are not touched.
@@ -28,10 +32,12 @@ die() { echo "deck_build: $*" >&2; exit 1; }
 
 RESTORE=0
 APPIMAGE=
+BASE=
 for arg in "$@"; do
     case "$arg" in
         --restore) RESTORE=1 ;;
-        -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --base=*) BASE=${arg#--base=} ;;
+        -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) die "unknown option $arg (see --help)" ;;
         *) APPIMAGE=$arg ;;
     esac
@@ -89,14 +95,41 @@ if [ ! -f "$LIB" ]; then
     [ -f "$LIB" ] || die "the extracted AppImage has no runtime/libtotkrt.a (looked in $BUNDLE)"
 fi
 
-for need in llvm/bin/clang llvm/sysroot runtime/deps bin/ninja AppRun; do
+for need in llvm/bin/clang llvm/bin/llvm-ar llvm/sysroot runtime/deps bin/ninja AppRun; do
     [ -e "$BUNDLE/$need" ] || die "the extracted AppImage has no $need (looked in $BUNDLE)"
 done
+AR="$BUNDLE/llvm/bin/llvm-ar"
 
-# The AppImage's own library, kept once for --restore.
+# The AppImage's own library, kept once: every run starts from it, and --restore puts it back.
 [ -f "$ORIG" ] || cp "$LIB" "$ORIG"
 
-echo "deck_build: building libtotkrt.a from $ROOT/runtime"
+# What differs from the release, committed or not.
+cd "$ROOT"
+if [ -z "$BASE" ]; then
+    BASE=$(git merge-base HEAD origin/main 2>/dev/null) ||
+        die "cannot tell which commit the AppImage was built from (no origin/main here): pass --base=REV"
+fi
+git rev-parse -q --verify "$BASE^{commit}" >/dev/null || die "--base=$BASE is not a commit of this repository"
+CHANGED=$(git diff --name-only "$BASE" -- runtime)
+[ -n "$CHANGED" ] || die "runtime/ does not differ from $BASE: nothing to build"
+SOURCES=
+for f in $CHANGED; do
+    case "$f" in
+        *.c) [ -f "$f" ] || die "$f was deleted: the AppImage's library would keep its object. This needs a new AppImage."
+             SOURCES="$SOURCES $f" ;;
+        *.md|*.txt|*.example) ;;   # not compiled
+        *) die "$f changed, and only runtime/*.c files can be swapped into the AppImage's library (its sysroot has no
+  C++ standard headers, and the game's generated C uses the AppImage's own runtime headers). This needs a new AppImage." ;;
+    esac
+done
+[ -n "$SOURCES" ] || die "no runtime/*.c file differs from $BASE: nothing to build"
+echo "deck_build: changed since $(git rev-parse --short "$BASE"):$SOURCES"
+
+# build_game.py writes build/deck/rtlib/build.ninja with every runtime file's compile command and then builds them
+# all, which stops at the first C++ file. Only the Ninja file is wanted from it; its output goes to a log.
+LOG="$WORK/build_game.log"
+NINJA_FILE="$WORK/rtlib/build.ninja"
+rm -f "$NINJA_FILE"
 python3 "$ROOT/tools/build_game.py" --make-runtime-lib \
     --version totkns2 \
     --expected "$ROOT/tools/data/expected-totkns2.json" \
@@ -104,18 +137,41 @@ python3 "$ROOT/tools/build_game.py" --make-runtime-lib \
     --toolchain "$BUNDLE/llvm" \
     --sysroot "$BUNDLE/llvm/sysroot" \
     --deps "$BUNDLE/runtime/deps" \
-    --ninja "$BUNDLE/bin/ninja"
+    --ninja "$BUNDLE/bin/ninja" >"$LOG" 2>&1 || true
+[ -f "$NINJA_FILE" ] || { tail -n 20 "$LOG" >&2; die "build_game.py wrote no $NINJA_FILE (its output is in $LOG)"; }
 
-BUILT="$WORK/rtlib/libtotkrt.a"
-[ -f "$BUILT" ] || die "the build left no $BUILT"
-# The release refuses a library whose movie decoder was compiled without FFmpeg's H.264 (cutscenes would not play).
-grep -q -a avcodec_find_decoder "$WORK/rtlib/obj/runtime/h264_sdl.o" 2>/dev/null ||
-    die "h264_sdl.o was compiled without FFmpeg H.264 support: the library was not installed"
+# The changed files' objects, by the names build.ninja gives them (paths from the checkout's root).
+OBJECTS=
+for f in $SOURCES; do
+    OBJECTS="$OBJECTS build/deck/rtlib/obj/${f%.c}.o"
+done
+echo "deck_build: compiling$SOURCES"
+# shellcheck disable=SC2086   # the lists are split on purpose: paths under runtime/ have no spaces
+"$BUNDLE/bin/ninja" -f "$NINJA_FILE" $OBJECTS || die "the compile failed (see above)"
 
-cp "$BUILT" "$LIB"
+# A copy of the AppImage's library with those members replaced. ar names a member by its file name alone, so each
+# must be in the library exactly once, or the swap would add a second copy or replace the wrong one.
+NEW="$WORK/libtotkrt.a.new"
+cp "$ORIG" "$NEW"
+MEMBERS=$("$AR" t "$NEW")
+SWAPPED=
+for o in $OBJECTS; do
+    [ -f "$o" ] || die "the compile left no $o"
+    name=$(basename "$o")
+    n=$(printf '%s\n' "$MEMBERS" | grep -c -x -F "$name" || true)
+    [ "$n" = 1 ] || die "the AppImage's library holds $name $n times, not once: cannot swap it safely"
+    case "$name" in
+        # The release refuses a movie decoder compiled without FFmpeg's H.264 (cutscenes would not play).
+        h264_sdl.o) grep -q -a avcodec_find_decoder "$o" || die "h264_sdl.o was compiled without FFmpeg H.264 support" ;;
+    esac
+    SWAPPED="$SWAPPED $name"
+done
+# shellcheck disable=SC2086
+"$AR" rs "$NEW" $OBJECTS
+mv "$NEW" "$LIB"
 
 cat <<EOF
-deck_build: installed the new library into the extracted AppImage.
+deck_build: swapped$SWAPPED into the extracted AppImage's library.
 
   Start the launcher:   $BUNDLE/AppRun
   Then press Play: it relinks the game first, because the library changed.
