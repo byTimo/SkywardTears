@@ -87,6 +87,7 @@ typedef struct PoolRec {
 static void mirror_forget(PoolRec *r);   // pool_lock exclusive: off the mirrored list
 static int shadow_on;                    // shadow mode: imported pools get shadow storage instead (vk_mem_class_log)
 static int shadow_lazy;                  // TOTK_SHADOW_LAZY: a shadow is made at its pool's first GPU use (mirror_mode)
+static int shadow_snap;                  // TOTK_SHADOW_SNAP: a pool's sync reads the per-submission snapshots (mirror_mode)
 static int shadow_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size);
 static void shadow_touch(PoolRec *r);
 static void shadow_forget(PoolRec *r);
@@ -1365,9 +1366,37 @@ static void shadow_copy(PoolRec *r, uint64_t a, uint64_t b) {
     }
 }
 
+static void shadow_copy_newer(PoolRec *r, uint32_t since);
+
 // shadow_lock and gen_lock held: stamps the pool's written pages and copies those newer than its shadow.
+//
+// TOTK_SHADOW_SNAP (auto: on with an integrated GPU on Linux; mirror_mode): the written pages come from the
+// per-submission write-watch snapshots (snap_regions, shared with the texture checks), so each 2 MiB region is queried
+// at most once per guest submission, however many pools share it and however many parts of the submission touch them.
+// The GPU then reads a pool as of the first part that syncs it, nearer the submit call, the moment the game means
+// (vk_usnap.c). A page written after its region's snapshot keeps its OS bit and is stamped, and so copied, in the next
+// submission. Off, each pool is queried at every sync, as before. From TotK Recomp (runtime/vk_memory.c
+// shadow_sync_pool), which measured on a Steam Deck at Lookout Landing 716 pool syncs and 729 queries a frame taking
+// 4.8 ms of the replay thread, and about 58 queries and 1.7 ms with the snapshots. A Steam Deck log of this build
+// showed 140 pool syncs and as many queries a frame, 2.8 ms.
 static void shadow_sync_pool(PoolRec *r) {
     uint64_t lo = r->import_lo, hi = r->import_hi;
+    uint32_t epoch = shadow_snap ? vk_texture_epoch() : 0;   // 0 before the first submission
+    uint64_t r0 = lo >> SNAP_SHIFT, r1 = (hi - 1) >> SNAP_SHIFT;
+    if (epoch && r1 < SNAP_REGIONS) {
+        s_queries += snap_regions(r0, r1, epoch);   // stamps what the snapshot found, if the region was not seen yet
+        int untracked = 0;
+        for (uint64_t k = r0; k <= r1; k++) untracked |= snap_untracked[k];
+        uint32_t since = r->sgen;
+        r->sgen = gen_now;
+        if (untracked) {   // nothing tells which pages changed: all of them
+            s_untracked++;
+            shadow_copy(r, lo, hi);
+            return;
+        }
+        shadow_copy_newer(r, since);
+        return;
+    }
     uint32_t g = ++gen_now;
     int tracked = 1;
     for (uint64_t a = lo; a < hi;) {   // one query per run of regions that are not frozen
@@ -1386,6 +1415,12 @@ static void shadow_sync_pool(PoolRec *r) {
         shadow_copy(r, lo, hi);
         return;
     }
+    shadow_copy_newer(r, since);
+}
+
+// shadow_lock and gen_lock held: copies the pool's pages stamped after since into its shadow, in runs.
+static void shadow_copy_newer(PoolRec *r, uint32_t since) {
+    uint64_t lo = r->import_lo, hi = r->import_hi;
     uint64_t run = 0;
     for (uint64_t k = lo >> REG_SHIFT; k <= (hi - 1) >> REG_SHIFT; k++) {
         uint64_t a = k << REG_SHIFT, b = a + (1ull << REG_SHIFT);
@@ -1714,6 +1749,15 @@ static void mirror_mode(int discrete) {
     if (shadow_on) rt_log("mem: shadow storage: CPU-visible pools are host-visible copies of guest memory, not imports%s; "
                           "a shadow is made %s (TOTK_SHADOW_LAZY=%s)", sh && *sh ? " (TOTK_SHADOW)" : "",
                           shadow_lazy ? "at its pool's first GPU use" : "with its pool", sl);
+    // TOTK_SHADOW_SNAP (shadow_sync_pool): auto follows the same rule as TOTK_SHADOW_LAZY above.
+    const char *ss = cfg_value("TOTK_SHADOW_SNAP");
+#if defined(_WIN32) || defined(__APPLE__)
+    shadow_snap = shadow_on && !strcmp(ss, "1");
+#else
+    shadow_snap = shadow_on && (!strcmp(ss, "1") || (strcmp(ss, "0") && !discrete));
+#endif
+    if (shadow_on) rt_log("mem: shadow sync: %s (TOTK_SHADOW_SNAP=%s)",
+                          shadow_snap ? "per-submission region snapshots" : "a query per pool at every part", ss);
     rt_log("mem: mode %s (%s): %s", mode == 2 ? "verify" : mode ? "mirror" : "import", why,
            mode ? "pools used as buffers get a device-local mirror" : "every CPU-visible pool is imported host memory");
 }

@@ -70,5 +70,7 @@ rstick_sens = 100
 # mem_log = 0
 # Linux shadow copies of the game's GPU pools: auto (made at a pool's first GPU use with an integrated GPU), 0 (all made at once), 1
 # shadow_lazy = auto
+# Linux shadow sync: auto (one write-watch query per 2 MiB region per submission with an integrated GPU), 0 (a query per pool at every sync), 1
+# shadow_snap = auto
 # Background Vulkan command recorder thread (default 1 on all GPUs; set 0 to troubleshoot)
 # vk_recorder = 1

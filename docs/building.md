@@ -172,7 +172,8 @@ writes come back at its fence. In play that costs about 0.2 ms a frame and doubl
 1.1 GB in 1.2.1; a Steam Deck log of 1.4.3 had 5.4 GB of shadows, 457 MiB of them in pools the GPU had used). With an
 integrated GPU, which shares system memory, a pool's shadow is therefore made at its first GPU use
 (`shadow_lazy = auto`; `0` makes every shadow with its pool, as before and as a discrete GPU still does; `1` forces
-it on). `TOTK_SHADOW=1` turns shadow storage on under Windows too. The Steam Deck's RADV has `VK_EXT_external_memory_host` as
+it on), and the sync before a submit takes the written pages from the per-submission write-watch snapshots
+(`shadow_snap = auto`; `0` queries each pool at every sync, as before). `TOTK_SHADOW=1` turns shadow storage on under Windows too. The Steam Deck's RADV has `VK_EXT_external_memory_host` as
 well: the shadow copies are chosen for the measured cost above, not for a missing extension.
 
 The Deck's GPU (Van Gogh) has no native ASTC, so its textures go through the compute decoder (`runtime/vk_astc.c`,
