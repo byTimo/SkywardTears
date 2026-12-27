@@ -10,7 +10,7 @@
 # Only for changes that leave runtime/*.h alone: the game's generated C is compiled against the headers inside the
 # AppImage, which this script does not replace.
 #
-#   ./deck_build.sh                      # finds SteelTemple-SkywardTears-*.AppImage in the usual folders
+#   ./deck_build.sh                      # finds *SkywardTears*.AppImage under the home folder or an SD card
 #   ./deck_build.sh /path/to/the.AppImage
 #   ./deck_build.sh --restore            # puts the AppImage's own library back into the extracted copy
 #
@@ -54,19 +54,38 @@ mkdir -p "$WORK"
 # The extracted AppImage, once. A second run reuses it.
 if [ ! -f "$LIB" ]; then
     if [ -z "$APPIMAGE" ]; then
-        for dir in "$HOME" "$HOME/Downloads" "$HOME/Applications" "$HOME/Desktop" "$ROOT"; do
-            for f in "$dir"/SteelTemple-SkywardTears-*.AppImage; do
-                [ -f "$f" ] && APPIMAGE=$f   # the last match in name order: the highest version in the last folder
-            done
-            [ -n "$APPIMAGE" ] && break
-        done
+        # Anywhere a few folders below the home folder, this checkout or a mounted SD card, whatever the file's exact
+        # name and letter case; the last in name order, so the highest version.
+        APPIMAGE=$(find "$HOME" "$ROOT" /run/media -maxdepth 5 -type f -iname '*SkywardTears*.AppImage' \
+                        -not -path "$WORK/*" 2>/dev/null | sort | tail -n 1)
+        [ -n "$APPIMAGE" ] || die "found no *SkywardTears*.AppImage under $HOME, $ROOT or /run/media.
+  Pass the file itself, in quotes if its path has spaces:  $0 \"/path/to/SteelTemple-SkywardTears-0.3.1-x86_64.AppImage\""
+        echo "deck_build: using $APPIMAGE"
     fi
-    [ -n "$APPIMAGE" ] || die "no SteelTemple-SkywardTears-*.AppImage found: pass its path"
-    [ -f "$APPIMAGE" ] || die "$APPIMAGE is not a file"
-    [ -x "$APPIMAGE" ] || die "$APPIMAGE is not executable: chmod +x it first"
+    case "$APPIMAGE" in
+        "~/"*) APPIMAGE="$HOME/${APPIMAGE#\~/}" ;;   # a quoted ~ the shell did not expand
+    esac
+    if [ -d "$APPIMAGE" ]; then
+        die "$APPIMAGE is a folder: pass the .AppImage file inside it"
+    fi
+    [ -f "$APPIMAGE" ] || die "there is no file at $APPIMAGE (check the path; quote it if it has spaces)"
     APPIMAGE=$(cd "$(dirname "$APPIMAGE")" && pwd)/$(basename "$APPIMAGE")
+    # An AppImage extracts itself, so it has to be runnable. One without the executable bit (a fresh download, or a
+    # card whose file system has none) is copied into the work folder and run from there; the original stays as it is.
+    COPY=
+    if [ ! -x "$APPIMAGE" ]; then
+        COPY="$WORK/appimage-copy.AppImage"
+        echo "deck_build: $APPIMAGE is not executable; working on a copy"
+        cp "$APPIMAGE" "$COPY"
+        chmod +x "$COPY"
+        APPIMAGE=$COPY
+    fi
     echo "deck_build: extracting $APPIMAGE into $WORK"
-    (cd "$WORK" && "$APPIMAGE" --appimage-extract >/dev/null)
+    rm -rf "$BUNDLE"
+    (cd "$WORK" && "$APPIMAGE" --appimage-extract >/dev/null) ||
+        die "$APPIMAGE did not extract. If it sits on an SD card, copy it to $HOME and pass that copy;
+  otherwise check that it is a complete download of the Linux AppImage."
+    [ -z "$COPY" ] || rm -f "$COPY"
     [ -f "$LIB" ] || die "the extracted AppImage has no runtime/libtotkrt.a (looked in $BUNDLE)"
 fi
 
